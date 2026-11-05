@@ -55,6 +55,77 @@ type oauthStatusError struct {
 func (e oauthStatusError) Error() string   { return fmt.Sprintf("status %d: %s", e.code, e.msg) }
 func (e oauthStatusError) StatusCode() int { return e.code }
 
+func TestRefreshAuthForRequest_DisabledClaudeOAuth(t *testing.T) {
+	setRefreshLeadFactory(t, "claude", func() *time.Duration {
+		lead := time.Minute
+		return &lead
+	})
+	for _, statusOnly := range []bool{false, true} {
+		t.Run(fmt.Sprintf("statusOnly=%t", statusOnly), func(t *testing.T) {
+			ctx := context.Background()
+			manager := NewManager(nil, &RoundRobinSelector{}, nil)
+			executor := &mockOAuthErrorExecutor{id: "claude"}
+			manager.RegisterExecutor(executor)
+			auth, err := manager.Register(ctx, &Auth{
+				ID: "disabled-claude", Provider: "claude", Status: StatusActive,
+				Metadata: map[string]any{"access_token": "expired-token", "refresh_token": "refresh-1", "expires_at": time.Now().Add(-time.Hour).Format(time.RFC3339)},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			job := manager.markRefreshPending(nil, auth.ID, auth.RegistrationEpoch, time.Now())
+			if job == nil {
+				t.Fatal("enabled credential did not queue refresh")
+			}
+			manager.mu.Lock()
+			current := manager.auths[auth.ID]
+			current.Disabled = !statusOnly
+			if statusOnly {
+				current.Status = StatusDisabled
+			}
+			disabled := current.Clone()
+			manager.mu.Unlock()
+			if manager.shouldRefresh(disabled, time.Now()) {
+				t.Fatal("disabled Claude OAuth must not be eligible for refresh")
+			}
+			if _, ok := nextRefreshCheckAt(time.Now(), disabled, time.Minute); ok {
+				t.Fatal("disabled Claude OAuth must not be scheduled")
+			}
+			if !manager.beginRefreshJob(ctx, job) {
+				t.Fatal("queued job did not start")
+			}
+			if _, err := manager.refreshAuthForRequestAtEpoch(ctx, auth.ID, "", auth.RegistrationEpoch); err == nil {
+				t.Fatal("queued refresh must fail after disable")
+			}
+			manager.finishRefreshJob(job, time.Time{}, false)
+			if manager.markRefreshPending(nil, auth.ID, auth.RegistrationEpoch, time.Now()) != nil {
+				t.Fatal("disabled Claude OAuth must not queue another refresh")
+			}
+			if _, err := manager.ForceRefreshAuth(ctx, auth.ID); err == nil {
+				t.Fatal("forced refresh must fail for disabled Claude OAuth")
+			}
+			manager.ForceRefreshAll(ctx)
+			if calls := executor.refreshCalls.Load(); calls != 0 {
+				t.Fatalf("disabled refresh calls = %d, want 0", calls)
+			}
+			manager.mu.Lock()
+			manager.auths[auth.ID].Disabled = false
+			manager.auths[auth.ID].Status = StatusActive
+			manager.mu.Unlock()
+			enabled, _ := manager.GetByID(auth.ID)
+			if _, ok := nextRefreshCheckAt(time.Now(), enabled, time.Minute); !ok || !manager.shouldRefresh(enabled, time.Now()) {
+				t.Fatal("re-enabled Claude OAuth must be scheduled and eligible")
+			}
+			if _, err := manager.ForceRefreshAuth(ctx, auth.ID); err != nil {
+				t.Fatalf("re-enabled refresh failed: %v", err)
+			}
+			if calls := executor.refreshCalls.Load(); calls != 1 {
+				t.Fatalf("re-enabled refresh calls = %d, want 1", calls)
+			}
+		})
+	}
+}
+
 func TestRefreshAuthForRequest_NormalDisabledAuth_RefreshesTokenSuccessfully(t *testing.T) {
 	ctx := context.Background()
 	manager := NewManager(nil, &RoundRobinSelector{}, nil)

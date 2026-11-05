@@ -25,6 +25,66 @@ import (
 	sdkconfig "github.com/router-for-me/CLIProxyAPI/v8/sdk/config"
 )
 
+func TestAPICallDisabledClaudeOAuth(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		provider string
+		disabled bool
+		status   coreauth.Status
+		apiKey   bool
+		blocked  bool
+	}{
+		{name: "disabled flag", provider: "claude", disabled: true, blocked: true},
+		{name: "disabled status", provider: "claude", status: coreauth.StatusDisabled, blocked: true},
+		{name: "enabled", provider: "claude"},
+		{name: "api key", provider: "claude", disabled: true, apiKey: true},
+		{name: "other provider", provider: "codex", disabled: true},
+	} {
+		for _, proxyOverride := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/proxy=%t", tc.name, proxyOverride), func(t *testing.T) {
+				var calls atomic.Int32
+				upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+					calls.Add(1)
+					w.WriteHeader(http.StatusOK)
+				}))
+				defer upstream.Close()
+				manager := coreauth.NewManager(nil, nil, nil)
+				auth := &coreauth.Auth{ID: "credential", Provider: tc.provider, Disabled: tc.disabled, Status: tc.status, Metadata: map[string]any{"access_token": "token"}}
+				if tc.apiKey {
+					auth.Attributes = map[string]string{"api_key": "key"}
+				}
+				registered, err := manager.Register(t.Context(), auth)
+				if err != nil {
+					t.Fatal(err)
+				}
+				h := &Handler{authManager: manager}
+				router := gin.New()
+				router.POST("/", h.APICall)
+				body := apiCallRequest{AuthIndexSnake: &registered.Index, Method: http.MethodGet, URL: upstream.URL}
+				if proxyOverride {
+					body.ProxyURL = upstream.URL
+					body.Header = map[string]string{"Authorization": "Bearer $TOKEN$"}
+				}
+				payload, err := json.Marshal(body)
+				if err != nil {
+					t.Fatal(err)
+				}
+				recorder := httptest.NewRecorder()
+				request := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(string(payload)))
+				request.Header.Set("Content-Type", "application/json")
+				router.ServeHTTP(recorder, request)
+				wantStatus, wantCalls := http.StatusOK, int32(1)
+				if tc.blocked {
+					wantStatus, wantCalls = http.StatusForbidden, 0
+				}
+				if recorder.Code != wantStatus || calls.Load() != wantCalls {
+					t.Fatalf("status = %d, upstream calls = %d; want %d, %d; body = %s", recorder.Code, calls.Load(), wantStatus, wantCalls, recorder.Body.String())
+				}
+			})
+		}
+	}
+}
+
 func TestAPICallUsesRequestProxyURL(t *testing.T) {
 	t.Parallel()
 

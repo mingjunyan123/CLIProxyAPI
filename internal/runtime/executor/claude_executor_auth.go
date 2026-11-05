@@ -3,6 +3,7 @@ package executor
 import (
 	"context"
 	"fmt"
+	"net/http"
 	"strings"
 	"time"
 
@@ -73,6 +74,9 @@ func isClaudeOAuthScope403(err error) bool {
 }
 
 func (e *ClaudeExecutor) PrepareRequestAuth(ctx context.Context, auth *cliproxyauth.Auth) (*cliproxyauth.Auth, error) {
+	if auth.IsDisabledClaudeOAuth() {
+		return nil, cliproxyauth.NewRequestScopedError("Claude OAuth credential is disabled", http.StatusForbidden)
+	}
 	if auth == nil || !e.ShouldPrepareRequestAuth(auth) {
 		return auth, nil
 	}
@@ -147,6 +151,9 @@ func (e *ClaudeExecutor) fetchClaudeOAuthProfile(ctx context.Context, auth *clip
 }
 
 func (e *ClaudeExecutor) Refresh(ctx context.Context, auth *cliproxyauth.Auth) (*cliproxyauth.Auth, error) {
+	if auth.IsDisabledClaudeOAuth() {
+		return nil, cliproxyauth.NewRequestScopedError("Claude OAuth credential is disabled", http.StatusForbidden)
+	}
 	log.Debugf("claude executor: refresh called")
 	if refreshed, handled, err := helps.RefreshAuthViaHome(ctx, e.cfg, auth); handled {
 		return refreshed, err

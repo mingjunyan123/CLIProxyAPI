@@ -436,6 +436,9 @@ func NewUtlsHTTPClient(ctx context.Context, cfg *config.Config, auth *cliproxyau
 		if clientOut != nil && handshakeTimeout > 0 {
 			clientOut.Transport = &tlsHandshakeTimeoutRoundTripper{base: clientOut.Transport, timeout: handshakeTimeout}
 		}
+		if clientOut != nil && auth != nil && strings.EqualFold(strings.TrimSpace(auth.Provider), "claude") {
+			clientOut.Transport = &claudeOAuthGuardRoundTripper{base: clientOut.Transport, auth: auth}
+		}
 	}()
 	proxyURL := effectiveProxyURL(ctx, cfg, auth)
 
@@ -468,4 +471,16 @@ func NewUtlsHTTPClient(ctx context.Context, cfg *config.Config, auth *cliproxyau
 		client.Timeout = timeout
 	}
 	return client
+}
+
+type claudeOAuthGuardRoundTripper struct {
+	base http.RoundTripper
+	auth *cliproxyauth.Auth
+}
+
+func (t *claudeOAuthGuardRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	if t.auth.IsDisabledClaudeOAuth() {
+		return nil, cliproxyauth.NewRequestScopedError("Claude OAuth credential is disabled", http.StatusForbidden)
+	}
+	return t.base.RoundTrip(req)
 }

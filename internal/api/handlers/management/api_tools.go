@@ -135,6 +135,10 @@ func (h *Handler) APICall(c *gin.Context) {
 
 	authIndex := firstNonEmptyString(body.AuthIndexSnake, body.AuthIndexCamel, body.AuthIndexPascal)
 	auth := h.authByIndex(authIndex)
+	if auth.IsDisabledClaudeOAuth() {
+		c.JSON(http.StatusForbidden, gin.H{"error": "Claude OAuth credential is disabled"})
+		return
+	}
 
 	reqHeaders := body.Header
 	if reqHeaders == nil {

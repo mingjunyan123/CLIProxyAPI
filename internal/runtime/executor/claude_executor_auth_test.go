@@ -5,6 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync/atomic"
 	"testing"
 
 	claudeauth "github.com/router-for-me/CLIProxyAPI/v8/internal/auth/claude"
@@ -13,6 +16,104 @@ import (
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
 )
+
+func TestClaudeExecutorDisabledOAuthRequests(t *testing.T) {
+	req := cliproxyexecutor.Request{Model: "claude-sonnet-4-6", Payload: []byte(`{"model":"claude-sonnet-4-6","max_tokens":16,"messages":[{"role":"user","content":"hello"}]}`)}
+	opts := cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatClaude}
+	for _, operation := range []struct {
+		name string
+		run  func(context.Context, *ClaudeExecutor, *cliproxyauth.Auth) error
+	}{
+		{name: "execute", run: func(ctx context.Context, e *ClaudeExecutor, a *cliproxyauth.Auth) error {
+			_, err := e.Execute(ctx, a, req, opts)
+			return err
+		}},
+		{name: "stream", run: func(ctx context.Context, e *ClaudeExecutor, a *cliproxyauth.Auth) error {
+			_, err := e.ExecuteStream(ctx, a, req, opts)
+			return err
+		}},
+		{name: "count", run: func(ctx context.Context, e *ClaudeExecutor, a *cliproxyauth.Auth) error {
+			_, err := e.CountTokens(ctx, a, req, opts)
+			return err
+		}},
+		{name: "http", run: func(ctx context.Context, e *ClaudeExecutor, a *cliproxyauth.Auth) error {
+			httpReq, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://api.anthropic.com/test", nil)
+			if err != nil {
+				return err
+			}
+			_, err = e.HttpRequest(ctx, a, httpReq)
+			return err
+		}},
+	} {
+		for _, state := range []string{"flag", "status", "enabled"} {
+			t.Run(operation.name+"/"+state, func(t *testing.T) {
+				calls := 0
+				upstreamErr := errors.New("test upstream reached")
+				ctx := context.WithValue(t.Context(), "cliproxy.roundtripper", http.RoundTripper(roundTripperFunc(func(*http.Request) (*http.Response, error) {
+					calls++
+					return nil, upstreamErr
+				})))
+				auth := &cliproxyauth.Auth{
+					Provider: "claude", Disabled: state == "flag",
+					Attributes: map[string]string{"api_key": "sk-ant-oat-disabled-test", "auth_kind": "oauth"},
+					Metadata: map[string]any{
+						"account_uuid":                        "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+						claudeauth.ClaudeDeviceIDsMetadataKey: []string{"0000000000000000000000000000000000000000000000000000000000000000"},
+					},
+				}
+				if state == "status" {
+					auth.Status = cliproxyauth.StatusDisabled
+				}
+				err := operation.run(ctx, NewClaudeExecutor(&config.Config{}), auth)
+				if state == "enabled" {
+					if calls != 1 || err == nil || !strings.Contains(err.Error(), upstreamErr.Error()) {
+						t.Fatalf("enabled calls = %d, error = %v; want one upstream attempt", calls, err)
+					}
+				} else if calls != 0 || err == nil || !strings.Contains(err.Error(), "Claude OAuth credential is disabled") {
+					t.Fatalf("disabled calls = %d, error = %v; want zero calls and disabled error", calls, err)
+				}
+			})
+		}
+	}
+}
+
+func TestClaudeExecutorDisabledOAuthControlPlane(t *testing.T) {
+	var refreshCalls atomic.Int32
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		refreshCalls.Add(1)
+		w.WriteHeader(http.StatusBadRequest)
+	}))
+	defer proxy.Close()
+	for _, state := range []string{"flag", "status", "enabled"} {
+		t.Run(state, func(t *testing.T) {
+			profileCalls := 0
+			e := NewClaudeExecutor(&config.Config{})
+			e.oauthProfileFetcher = func(context.Context, *cliproxyauth.Auth, string) (*claudeauth.OAuthProfile, error) {
+				profileCalls++
+				return nil, errors.New("test profile reached")
+			}
+			auth := &cliproxyauth.Auth{
+				Provider: "claude", Disabled: state == "flag", ProxyURL: proxy.URL,
+				Metadata: map[string]any{"access_token": "sk-ant-oat-control-plane", "refresh_token": "refresh-" + state},
+			}
+			if state == "status" {
+				auth.Status = cliproxyauth.StatusDisabled
+			}
+			_, errPrepare := e.PrepareRequestAuth(t.Context(), auth)
+			if state == "enabled" {
+				if profileCalls != 1 {
+					t.Fatalf("enabled profile calls = %d, want 1; error: %v", profileCalls, errPrepare)
+				}
+				return
+			}
+			beforeRefresh := refreshCalls.Load()
+			_, errRefresh := e.Refresh(t.Context(), auth)
+			if profileCalls != 0 || refreshCalls.Load() != beforeRefresh || errPrepare == nil || errRefresh == nil || !strings.Contains(errRefresh.Error(), "Claude OAuth credential is disabled") {
+				t.Fatalf("disabled profile calls = %d, refresh calls = %d; errors: %v, %v", profileCalls, refreshCalls.Load()-beforeRefresh, errPrepare, errRefresh)
+			}
+		})
+	}
+}
 
 func TestClaudeExecutorDuplicateMetadataIsRequestScoped(t *testing.T) {
 	testCases := []struct {

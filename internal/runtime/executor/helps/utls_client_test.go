@@ -29,6 +29,52 @@ func (f utlsClientRoundTripFunc) RoundTrip(req *http.Request) (*http.Response, e
 	return f(req)
 }
 
+func TestNewUtlsHTTPClientDisabledClaudeOAuth(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		provider string
+		disabled bool
+		status   cliproxyauth.Status
+		apiKey   bool
+		proxy    bool
+		blocked  bool
+	}{
+		{name: "disabled flag", provider: "claude", disabled: true, blocked: true},
+		{name: "disabled status", provider: "claude", status: cliproxyauth.StatusDisabled, blocked: true},
+		{name: "disabled with proxy", provider: "claude", disabled: true, proxy: true, blocked: true},
+		{name: "enabled", provider: "claude"},
+		{name: "api key", provider: "claude", disabled: true, apiKey: true},
+		{name: "other provider", provider: "codex", disabled: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			calls := 0
+			ctx := context.WithValue(t.Context(), "cliproxy.roundtripper", http.RoundTripper(utlsClientRoundTripFunc(func(*http.Request) (*http.Response, error) {
+				calls++
+				return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: http.NoBody}, nil
+			})))
+			auth := &cliproxyauth.Auth{Provider: tc.provider, Disabled: tc.disabled, Status: tc.status, Metadata: map[string]any{"access_token": "token"}}
+			if tc.apiKey {
+				auth.Attributes = map[string]string{"api_key": "key"}
+			}
+			if tc.proxy {
+				auth.ProxyURL = "http://127.0.0.1:1"
+			}
+			client := NewUtlsHTTPClient(ctx, nil, auth, 0)
+			resp, err := client.Get("https://api.anthropic.com/test")
+			if resp != nil {
+				resp.Body.Close()
+			}
+			if tc.blocked {
+				if err == nil || calls != 0 || !strings.Contains(err.Error(), "Claude OAuth credential is disabled") {
+					t.Fatalf("disabled request error = %v, calls = %d, want error and 0 calls", err, calls)
+				}
+			} else if err != nil || calls != 1 {
+				t.Fatalf("allowed request error = %v, calls = %d, want nil and 1 call", err, calls)
+			}
+		})
+	}
+}
+
 type trackedReadCloser struct {
 	io.Reader
 	closeCount int

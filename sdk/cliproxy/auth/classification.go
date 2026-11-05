@@ -49,6 +49,12 @@ func (a *Auth) AuthKind() string {
 	return ""
 }
 
+// IsDisabledClaudeOAuth reports whether outbound requests for this Claude OAuth credential are blocked.
+func (a *Auth) IsDisabledClaudeOAuth() bool {
+	return a != nil && (a.Disabled || a.Status == StatusDisabled) &&
+		strings.EqualFold(strings.TrimSpace(a.Provider), "claude") && a.AuthKind() == AuthKindOAuth
+}
+
 // AuthSourceKind returns where the Auth entry came from at runtime.
 func (a *Auth) AuthSourceKind() string {
 	if a == nil {

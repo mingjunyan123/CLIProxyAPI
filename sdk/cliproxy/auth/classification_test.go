@@ -2,6 +2,28 @@ package auth
 
 import "testing"
 
+func TestIsDisabledClaudeOAuth(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		auth *Auth
+		want bool
+	}{
+		{name: "nil"},
+		{name: "flag", auth: &Auth{Provider: "claude", Disabled: true, Metadata: map[string]any{"access_token": "token"}}, want: true},
+		{name: "status", auth: &Auth{Provider: " CLAUDE ", Status: StatusDisabled, Attributes: map[string]string{AttributeAuthKind: "oauth"}}, want: true},
+		{name: "explicit oauth", auth: &Auth{Provider: "claude", Disabled: true, Attributes: map[string]string{AttributeAuthKind: "oauth", AttributeAPIKey: "token"}}, want: true},
+		{name: "api key", auth: &Auth{Provider: "claude", Disabled: true, Attributes: map[string]string{AttributeAPIKey: "key"}, Metadata: map[string]any{"email": "user@example.com"}}},
+		{name: "enabled", auth: &Auth{Provider: "claude", Metadata: map[string]any{"access_token": "token"}}},
+		{name: "other provider", auth: &Auth{Provider: "codex", Disabled: true, Metadata: map[string]any{"access_token": "token"}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := tc.auth.IsDisabledClaudeOAuth(); got != tc.want {
+				t.Fatalf("IsDisabledClaudeOAuth() = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
 func TestAuthKind(t *testing.T) {
 	tests := []struct {
 		name string
