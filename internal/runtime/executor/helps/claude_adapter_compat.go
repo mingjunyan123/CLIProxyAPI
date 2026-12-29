@@ -5,17 +5,6 @@ import (
 	"strings"
 )
 
-// claudeAdapterNativeEntrypoint extends native pass-through without adding
-// adapter-specific entrypoints to the upstream Claude client table.
-func claudeAdapterNativeEntrypoint(entrypoint string) bool {
-	switch entrypoint {
-	case "local-agent", "claude-desktop-3p":
-		return true
-	default:
-		return false
-	}
-}
-
 // claudeAdapterInboundDeviceID returns the caller's device_id when that field
 // is a non-empty string. Missing, blank, and non-string values return "" so
 // the credential pool still supplies the id.

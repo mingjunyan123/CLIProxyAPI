@@ -3,13 +3,13 @@ package auth
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"time"
 
+	"github.com/MoeForge/moego/json"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/codex"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
@@ -117,6 +117,11 @@ func (m *Manager) BindCodexSIWC(ctx context.Context, id string, expectedEpoch ui
 		// The file owns this toggle; stale attribute overrides must not mask it
 		// or prevent a later file edit from disabling SIWC.
 		delete(updated.Attributes, "use_siwc")
+		outerChanged := outerCredentialsChanged(current, updated)
+		if outerChanged {
+			clearRefreshTimestampAttributes(updated)
+		}
+		updated.LastRefreshedAt = ReconcileLastRefreshedAt(current, updated, outerChanged)
 		if disabled, ok := disk["disabled"].(bool); ok {
 			updated.Disabled = disabled
 		}
@@ -126,19 +131,10 @@ func (m *Manager) BindCodexSIWC(ctx context.Context, id string, expectedEpoch ui
 			updated.Status = StatusActive
 		}
 		now := time.Now()
+		if m.reconcileAdoptedAuthGrantStateLocked(current, updated, now) {
+			cooldownChanged = true
+		}
 		if !updated.Disabled {
-			applyPreservedRejectedTokens(current, updated, false)
-			if updated.RejectedAccessToken == "" || authAccessToken(updated) != updated.RejectedAccessToken {
-				if hasUnauthorizedAuthFailure(current) || (updated.LastError != nil && isUnauthorizedError(updated.LastError)) {
-					updated.Unavailable = false
-					updated.LastError = nil
-					updated.StatusMessage = ""
-					updated.Status = StatusActive
-					updated.NextRetryAfter = time.Time{}
-					cooldownChanged = true
-				}
-				clearUnauthorizedModelStates(updated, now)
-			}
 			// The helper can clear errors while preserving a model quota block.
 			if len(updated.ModelStates) > 0 {
 				cooldownChanged = true

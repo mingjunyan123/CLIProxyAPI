@@ -5,7 +5,6 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
-	"encoding/base64"
 	"errors"
 	"fmt"
 	"io"
@@ -16,19 +15,34 @@ import (
 	"sync"
 	"time"
 
+	"github.com/MoeForge/moego/base64"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/httpwire"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/usage"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/proxyutil"
 	log "github.com/sirupsen/logrus"
 	"golang.org/x/net/proxy"
 )
 
+// The transport sees every actual hop without changing the client's redirect
+// policy, credential filtering or response-body handling.
+type hostUsageTransport struct {
+	http.RoundTripper
+	observer *usage.UpstreamObserver
+}
+
+func (t hostUsageTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	t.observer.ObserveHTTP(req)
+	return t.RoundTripper.RoundTrip(req)
+}
+
 type hostHTTPClient struct {
 	host            *Host
+	upstream        *usage.UpstreamObserver
 	auth            *coreauth.Auth
 	provider        string
 	requestProxyURL string
@@ -38,7 +52,7 @@ func (h *Host) newHTTPClient(auth *coreauth.Auth, providers ...string) pluginapi
 	return h.newHTTPClientWithProxy(auth, "", providers...)
 }
 
-func (h *Host) newHTTPClientWithProxy(auth *coreauth.Auth, requestProxyURL string, providers ...string) pluginapi.HostHTTPClient {
+func (h *Host) newHTTPClientWithProxy(auth *coreauth.Auth, requestProxyURL string, providers ...string) *hostHTTPClient {
 	provider := ""
 	if len(providers) > 0 {
 		provider = providers[0]
@@ -166,6 +180,18 @@ func (c *hostHTTPClient) doHTTP(ctx context.Context, req pluginapi.HTTPRequest) 
 	if client == nil {
 		client = &http.Client{}
 	}
+	// In-process executors own the client; RPC callbacks restore the call context.
+	observer := c.upstream
+	if observer == nil {
+		observer = usage.UpstreamObserverFromContext(ctx)
+	}
+	if observer != nil {
+		base := client.Transport
+		if base == nil {
+			base = http.DefaultTransport
+		}
+		client.Transport = hostUsageTransport{RoundTripper: base, observer: observer}
+	}
 	cliproxyexecutor.MarkUpstreamAttempt(ctx)
 	resp, errDo := client.Do(httpReq)
 	if errDo != nil {
@@ -221,6 +247,7 @@ func (c *hostHTTPClient) newHTTPClientForRequest(ctx context.Context, cfg *confi
 		if client == nil {
 			client = &http.Client{}
 		}
+		installPluginRedirectPolicy(client)
 		return client, nil, nil
 	}
 
@@ -514,14 +541,99 @@ func (c *hostHTTPClient) newHTTPClientForRequest(ctx context.Context, cfg *confi
 		CheckRedirect: func(redirectReq *http.Request, via []*http.Request) error {
 			reqHolder.set(redirectReq)
 			baseTransport.CloseIdleConnections()
-			if len(via) >= 10 {
-				return errors.New("stopped after 10 redirects")
-			}
-			return nil
+			return checkPluginRedirect(redirectReq, via, nil)
 		},
 	}
 
 	return client, cleanup, nil
+}
+
+func installPluginRedirectPolicy(client *http.Client) {
+	if client == nil {
+		return
+	}
+	previous := client.CheckRedirect
+	client.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		return checkPluginRedirect(req, via, previous)
+	}
+}
+
+func checkPluginRedirect(req *http.Request, via []*http.Request, previous func(*http.Request, []*http.Request) error) error {
+	// net/http rebuilds each redirect request from the initial request's headers,
+	// so strip credential headers whenever the target or any intermediate hop
+	// leaves the initial request's origin (scheme + host:port).
+	if crossOriginRedirect(req, via) {
+		for name := range req.Header {
+			if isPluginCredentialHeader(name) {
+				// Delete the exact map key because Header.Del canonicalizes and
+				// would miss non-canonical keys such as "x-api-key".
+				delete(req.Header, name)
+			}
+		}
+	}
+	if previous != nil {
+		return previous(req, via)
+	}
+	if len(via) >= 10 {
+		return errors.New("stopped after 10 redirects")
+	}
+	return nil
+}
+
+func crossOriginRedirect(req *http.Request, via []*http.Request) bool {
+	if req == nil || len(via) == 0 || via[0] == nil {
+		return false
+	}
+	origin := via[0].URL
+	if !sameRedirectOrigin(origin, req.URL) {
+		return true
+	}
+	for _, hop := range via[1:] {
+		if hop == nil || !sameRedirectOrigin(origin, hop.URL) {
+			return true
+		}
+	}
+	return false
+}
+
+func sameRedirectOrigin(a, b *url.URL) bool {
+	if a == nil || b == nil || a.Hostname() == "" || b.Hostname() == "" {
+		return false
+	}
+	return strings.EqualFold(a.Scheme, b.Scheme) &&
+		strings.EqualFold(a.Hostname(), b.Hostname()) &&
+		redirectOriginPort(a) == redirectOriginPort(b)
+}
+
+func redirectOriginPort(u *url.URL) string {
+	if u == nil {
+		return ""
+	}
+	if port := u.Port(); port != "" {
+		return port
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "http":
+		return "80"
+	case "https":
+		return "443"
+	default:
+		return ""
+	}
+}
+
+func isPluginCredentialHeader(name string) bool {
+	lower := strings.ToLower(strings.TrimSpace(name))
+	switch lower {
+	case "authorization", "proxy-authorization", "cookie", "cookie2", "www-authenticate":
+		return true
+	}
+	return strings.Contains(lower, "api-key") ||
+		strings.Contains(lower, "apikey") ||
+		strings.Contains(lower, "api_key") ||
+		strings.Contains(lower, "token") ||
+		strings.Contains(lower, "secret") ||
+		strings.Contains(lower, "credential")
 }
 
 type requestHolder struct {
